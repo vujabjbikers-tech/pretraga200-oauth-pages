@@ -1,0 +1,1282 @@
+name: Build public offline reader 138
+on:
+  push:
+    branches: [reader-build-138]
+    paths: ['.github/workflows/build-reader-138.yml']
+permissions:
+  contents: read
+concurrency:
+  group: reader-build-138
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+      OMP_NUM_THREADS: '2'
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13.5'
+      - name: Install exact public packages
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p package/wheels
+          python -m venv build-env
+          build-env/bin/python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.9.1 torchvision==0.24.1
+          build-env/bin/python -m pip install --index-url https://pypi.org/simple 'docling[easyocr]==2.150.1' 'easyocr==1.7.2'
+          build-env/bin/python -m pip check
+          build-env/bin/python -m pip freeze --all > package/requirements.txt
+          grep -Ei '^(torch|torchvision)==' package/requirements.txt > cpu.txt
+          grep -Eiv '^(torch|torchvision)==' package/requirements.txt > other.txt
+          grep -Fx 'torch==2.9.1+cpu' cpu.txt
+          grep -Fx 'torchvision==0.24.1+cpu' cpu.txt
+          build-env/bin/python -m pip wheel --no-deps --index-url https://download.pytorch.org/whl/cpu -w package/wheels -r cpu.txt
+          build-env/bin/python -m pip wheel --no-deps --index-url https://pypi.org/simple -w package/wheels -r other.txt
+      - name: Prefetch local English OCR and table models
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p package/reader-models
+          build-env/bin/docling-tools models download layout tableformer --output-dir package/reader-models
+          build-env/bin/docling-tools models download easyocr --easyocr-lang en --output-dir package/reader-models || true
+          mkdir -p package/reader-models/EasyOcr
+          for f in craft_mlt_25k english_g2; do
+            if ! test -s package/reader-models/EasyOcr/$f.pth; then
+              if [ "$f" = craft_mlt_25k ]; then tag=pre-v1.1.6; else tag=v1.3; fi
+              curl -fL --retry 3 "https://github.com/JaidedAI/EasyOCR/releases/download/$tag/$f.zip" -o "$f.zip"
+              unzip -j -o "$f.zip" "$f.pth" -d package/reader-models/EasyOcr
+            fi
+          done
+          (cd package/reader-models/EasyOcr && printf '%s\n' '2f8227d2def4037dcb3b34389dcf9ec1  craft_mlt_25k.pth' '5864788e1821be9e454ec108d61b887d  english_g2.pth' | md5sum -c -)
+      - name: Fresh offline installation and public synthetic OCR test
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python -m venv restore-env
+          export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PIP_NO_INDEX=1
+          export HF_HOME="$PWD/empty-hf"
+          mkdir -p "$HF_HOME"
+          restore-env/bin/python -m pip install --no-index --find-links package/wheels -r package/requirements.txt
+          restore-env/bin/python -m pip check
+          cat > public_smoke.py <<'PY'
+          from pathlib import Path
+          import json, importlib.metadata as m, platform
+          from PIL import Image, ImageDraw, ImageFont
+          from docling.document_converter import DocumentConverter, PdfFormatOption
+          from docling.datamodel.base_models import InputFormat
+          from docling.datamodel.pipeline_options import PdfPipelineOptions, EasyOcrOptions, TableStructureOptions
+          from docling.datamodel.accelerator_options import AcceleratorOptions, AcceleratorDevice
+          root=Path('package').resolve()
+          model=root/'reader-models'
+          pins={k:m.version(k) for k in ['torch','torchvision','docling','easyocr']}
+          assert pins=={'torch':'2.9.1+cpu','torchvision':'0.24.1+cpu','docling':'2.150.1','easyocr':'1.7.2'},pins
+          image=Image.new('RGB',(1800,1000),'white')
+          draw=ImageDraw.Draw(image)
+          font=ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',64)
+          for i,line in enumerate(['Alex Example','CEO','alex@example.com']):
+              draw.text((100,150+i*130),line,fill='black',font=font)
+          image.save(root/'public_fixture.pdf','PDF',resolution=150)
+          opt=PdfPipelineOptions(artifacts_path=model,enable_remote_services=False,do_ocr=True,do_table_structure=True,table_structure_options=TableStructureOptions(do_cell_matching=True),ocr_options=EasyOcrOptions(lang=['en'],use_gpu=False,force_full_page_ocr=True,download_enabled=False,model_storage_directory=str(model/'EasyOcr')),accelerator_options=AcceleratorOptions(num_threads=2,device=AcceleratorDevice.CPU))
+          converter=DocumentConverter(format_options={InputFormat.PDF:PdfFormatOption(pipeline_options=opt)})
+          doc=converter.convert(root/'public_fixture.pdf').document
+          result=doc.export_to_markdown()
+          print(result)
+          assert 'alex example' in result.lower() and 'ceo' in result.lower() and 'alex@example.com' in result.lower(),result
+          (root/'PUBLIC_OCR_PROOF.json').write_text(json.dumps({'versions':pins,'text':result,'engine':'easyocr','full_page':True,'offline':True},indent=2))
+          (root/'READER_PLATFORM.json').write_text(json.dumps({'system':platform.system(),'machine':platform.machine(),'python':platform.python_version(),'libc':list(platform.libc_ver())},indent=2))
+          PY
+          sudo unshare -n -- runuser -u "$(id -un)" -- env HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PIP_NO_INDEX=1 HF_HOME="$HF_HOME" OMP_NUM_THREADS=2 "$PWD/restore-env/bin/python" public_smoke.py
+          cp public_smoke.py package/
+      - name: Hash package and split into at most 32 MiB parts
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python - <<'PY'
+          import hashlib,json
+          from pathlib import Path
+          p=Path('package')
+          def digest(f):
+              with f.open('rb') as h:return hashlib.file_digest(h,'sha256').hexdigest()
+          for folder,name in [('wheels','WHEEL_MANIFEST.json'),('reader-models','MODEL_MANIFEST.json')]:
+              r=p/folder
+              d={f.relative_to(r).as_posix():digest(f) for f in sorted(r.rglob('*')) if f.is_file()}
+              assert d
+              (p/name).write_text(json.dumps(d,sort_keys=True,indent=2))
+          d=[{'path':f.relative_to(p).as_posix(),'size':f.stat().st_size,'sha256':digest(f)} for f in sorted(p.rglob('*')) if f.is_file()]
+          (p/'PACKAGE_MANIFEST.json').write_text(json.dumps(d,indent=2))
+          PY
+          mkdir -p chunks
+          tar -C package -czf reader138.tar.gz .
+          split -b 32M -d -a 3 reader138.tar.gz chunks/reader138.part
+          python - <<'PY'
+          import hashlib,json
+          from pathlib import Path
+          def info(f):
+              with f.open('rb') as h:return {'name':f.name,'size':f.stat().st_size,'sha256':hashlib.file_digest(h,'sha256').hexdigest()}
+          parts=sorted(Path('chunks').glob('reader138.part*'))
+          assert 0<len(parts)<=128
+          assert all(f.stat().st_size<=33554432 for f in parts)
+          Path('chunks/TRANSFER_MANIFEST.json').write_text(json.dumps({'archive':info(Path('reader138.tar.gz')),'parts':[info(f) for f in parts]},indent=2))
+          print('PACKAGE_PARTS',len(parts))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reader138-manifest
+          path: chunks/TRANSFER_MANIFEST.json
+          if-no-files-found: error
+          retention-days: 3
+      - name: Upload part 000
+        if: ${{ hashFiles('chunks/reader138.part000') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part000
+          path: chunks/reader138.part000
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 001
+        if: ${{ hashFiles('chunks/reader138.part001') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part001
+          path: chunks/reader138.part001
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 002
+        if: ${{ hashFiles('chunks/reader138.part002') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part002
+          path: chunks/reader138.part002
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 003
+        if: ${{ hashFiles('chunks/reader138.part003') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part003
+          path: chunks/reader138.part003
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 004
+        if: ${{ hashFiles('chunks/reader138.part004') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part004
+          path: chunks/reader138.part004
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 005
+        if: ${{ hashFiles('chunks/reader138.part005') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part005
+          path: chunks/reader138.part005
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 006
+        if: ${{ hashFiles('chunks/reader138.part006') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part006
+          path: chunks/reader138.part006
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 007
+        if: ${{ hashFiles('chunks/reader138.part007') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part007
+          path: chunks/reader138.part007
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 008
+        if: ${{ hashFiles('chunks/reader138.part008') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part008
+          path: chunks/reader138.part008
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 009
+        if: ${{ hashFiles('chunks/reader138.part009') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part009
+          path: chunks/reader138.part009
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 010
+        if: ${{ hashFiles('chunks/reader138.part010') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part010
+          path: chunks/reader138.part010
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 011
+        if: ${{ hashFiles('chunks/reader138.part011') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part011
+          path: chunks/reader138.part011
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 012
+        if: ${{ hashFiles('chunks/reader138.part012') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part012
+          path: chunks/reader138.part012
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 013
+        if: ${{ hashFiles('chunks/reader138.part013') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part013
+          path: chunks/reader138.part013
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 014
+        if: ${{ hashFiles('chunks/reader138.part014') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part014
+          path: chunks/reader138.part014
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 015
+        if: ${{ hashFiles('chunks/reader138.part015') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part015
+          path: chunks/reader138.part015
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 016
+        if: ${{ hashFiles('chunks/reader138.part016') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part016
+          path: chunks/reader138.part016
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 017
+        if: ${{ hashFiles('chunks/reader138.part017') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part017
+          path: chunks/reader138.part017
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 018
+        if: ${{ hashFiles('chunks/reader138.part018') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part018
+          path: chunks/reader138.part018
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 019
+        if: ${{ hashFiles('chunks/reader138.part019') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part019
+          path: chunks/reader138.part019
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 020
+        if: ${{ hashFiles('chunks/reader138.part020') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part020
+          path: chunks/reader138.part020
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 021
+        if: ${{ hashFiles('chunks/reader138.part021') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part021
+          path: chunks/reader138.part021
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 022
+        if: ${{ hashFiles('chunks/reader138.part022') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part022
+          path: chunks/reader138.part022
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 023
+        if: ${{ hashFiles('chunks/reader138.part023') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part023
+          path: chunks/reader138.part023
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 024
+        if: ${{ hashFiles('chunks/reader138.part024') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part024
+          path: chunks/reader138.part024
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 025
+        if: ${{ hashFiles('chunks/reader138.part025') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part025
+          path: chunks/reader138.part025
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 026
+        if: ${{ hashFiles('chunks/reader138.part026') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part026
+          path: chunks/reader138.part026
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 027
+        if: ${{ hashFiles('chunks/reader138.part027') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part027
+          path: chunks/reader138.part027
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 028
+        if: ${{ hashFiles('chunks/reader138.part028') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part028
+          path: chunks/reader138.part028
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 029
+        if: ${{ hashFiles('chunks/reader138.part029') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part029
+          path: chunks/reader138.part029
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 030
+        if: ${{ hashFiles('chunks/reader138.part030') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part030
+          path: chunks/reader138.part030
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 031
+        if: ${{ hashFiles('chunks/reader138.part031') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part031
+          path: chunks/reader138.part031
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 032
+        if: ${{ hashFiles('chunks/reader138.part032') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part032
+          path: chunks/reader138.part032
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 033
+        if: ${{ hashFiles('chunks/reader138.part033') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part033
+          path: chunks/reader138.part033
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 034
+        if: ${{ hashFiles('chunks/reader138.part034') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part034
+          path: chunks/reader138.part034
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 035
+        if: ${{ hashFiles('chunks/reader138.part035') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part035
+          path: chunks/reader138.part035
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 036
+        if: ${{ hashFiles('chunks/reader138.part036') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part036
+          path: chunks/reader138.part036
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 037
+        if: ${{ hashFiles('chunks/reader138.part037') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part037
+          path: chunks/reader138.part037
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 038
+        if: ${{ hashFiles('chunks/reader138.part038') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part038
+          path: chunks/reader138.part038
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 039
+        if: ${{ hashFiles('chunks/reader138.part039') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part039
+          path: chunks/reader138.part039
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 040
+        if: ${{ hashFiles('chunks/reader138.part040') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part040
+          path: chunks/reader138.part040
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 041
+        if: ${{ hashFiles('chunks/reader138.part041') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part041
+          path: chunks/reader138.part041
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 042
+        if: ${{ hashFiles('chunks/reader138.part042') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part042
+          path: chunks/reader138.part042
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 043
+        if: ${{ hashFiles('chunks/reader138.part043') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part043
+          path: chunks/reader138.part043
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 044
+        if: ${{ hashFiles('chunks/reader138.part044') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part044
+          path: chunks/reader138.part044
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 045
+        if: ${{ hashFiles('chunks/reader138.part045') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part045
+          path: chunks/reader138.part045
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 046
+        if: ${{ hashFiles('chunks/reader138.part046') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part046
+          path: chunks/reader138.part046
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 047
+        if: ${{ hashFiles('chunks/reader138.part047') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part047
+          path: chunks/reader138.part047
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 048
+        if: ${{ hashFiles('chunks/reader138.part048') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part048
+          path: chunks/reader138.part048
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 049
+        if: ${{ hashFiles('chunks/reader138.part049') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part049
+          path: chunks/reader138.part049
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 050
+        if: ${{ hashFiles('chunks/reader138.part050') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part050
+          path: chunks/reader138.part050
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 051
+        if: ${{ hashFiles('chunks/reader138.part051') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part051
+          path: chunks/reader138.part051
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 052
+        if: ${{ hashFiles('chunks/reader138.part052') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part052
+          path: chunks/reader138.part052
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 053
+        if: ${{ hashFiles('chunks/reader138.part053') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part053
+          path: chunks/reader138.part053
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 054
+        if: ${{ hashFiles('chunks/reader138.part054') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part054
+          path: chunks/reader138.part054
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 055
+        if: ${{ hashFiles('chunks/reader138.part055') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part055
+          path: chunks/reader138.part055
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 056
+        if: ${{ hashFiles('chunks/reader138.part056') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part056
+          path: chunks/reader138.part056
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 057
+        if: ${{ hashFiles('chunks/reader138.part057') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part057
+          path: chunks/reader138.part057
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 058
+        if: ${{ hashFiles('chunks/reader138.part058') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part058
+          path: chunks/reader138.part058
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 059
+        if: ${{ hashFiles('chunks/reader138.part059') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part059
+          path: chunks/reader138.part059
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 060
+        if: ${{ hashFiles('chunks/reader138.part060') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part060
+          path: chunks/reader138.part060
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 061
+        if: ${{ hashFiles('chunks/reader138.part061') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part061
+          path: chunks/reader138.part061
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 062
+        if: ${{ hashFiles('chunks/reader138.part062') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part062
+          path: chunks/reader138.part062
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 063
+        if: ${{ hashFiles('chunks/reader138.part063') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part063
+          path: chunks/reader138.part063
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 064
+        if: ${{ hashFiles('chunks/reader138.part064') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part064
+          path: chunks/reader138.part064
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 065
+        if: ${{ hashFiles('chunks/reader138.part065') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part065
+          path: chunks/reader138.part065
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 066
+        if: ${{ hashFiles('chunks/reader138.part066') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part066
+          path: chunks/reader138.part066
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 067
+        if: ${{ hashFiles('chunks/reader138.part067') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part067
+          path: chunks/reader138.part067
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 068
+        if: ${{ hashFiles('chunks/reader138.part068') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part068
+          path: chunks/reader138.part068
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 069
+        if: ${{ hashFiles('chunks/reader138.part069') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part069
+          path: chunks/reader138.part069
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 070
+        if: ${{ hashFiles('chunks/reader138.part070') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part070
+          path: chunks/reader138.part070
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 071
+        if: ${{ hashFiles('chunks/reader138.part071') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part071
+          path: chunks/reader138.part071
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 072
+        if: ${{ hashFiles('chunks/reader138.part072') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part072
+          path: chunks/reader138.part072
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 073
+        if: ${{ hashFiles('chunks/reader138.part073') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part073
+          path: chunks/reader138.part073
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 074
+        if: ${{ hashFiles('chunks/reader138.part074') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part074
+          path: chunks/reader138.part074
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 075
+        if: ${{ hashFiles('chunks/reader138.part075') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part075
+          path: chunks/reader138.part075
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 076
+        if: ${{ hashFiles('chunks/reader138.part076') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part076
+          path: chunks/reader138.part076
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 077
+        if: ${{ hashFiles('chunks/reader138.part077') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part077
+          path: chunks/reader138.part077
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 078
+        if: ${{ hashFiles('chunks/reader138.part078') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part078
+          path: chunks/reader138.part078
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 079
+        if: ${{ hashFiles('chunks/reader138.part079') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part079
+          path: chunks/reader138.part079
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 080
+        if: ${{ hashFiles('chunks/reader138.part080') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part080
+          path: chunks/reader138.part080
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 081
+        if: ${{ hashFiles('chunks/reader138.part081') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part081
+          path: chunks/reader138.part081
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 082
+        if: ${{ hashFiles('chunks/reader138.part082') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part082
+          path: chunks/reader138.part082
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 083
+        if: ${{ hashFiles('chunks/reader138.part083') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part083
+          path: chunks/reader138.part083
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 084
+        if: ${{ hashFiles('chunks/reader138.part084') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part084
+          path: chunks/reader138.part084
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 085
+        if: ${{ hashFiles('chunks/reader138.part085') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part085
+          path: chunks/reader138.part085
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 086
+        if: ${{ hashFiles('chunks/reader138.part086') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part086
+          path: chunks/reader138.part086
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 087
+        if: ${{ hashFiles('chunks/reader138.part087') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part087
+          path: chunks/reader138.part087
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 088
+        if: ${{ hashFiles('chunks/reader138.part088') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part088
+          path: chunks/reader138.part088
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 089
+        if: ${{ hashFiles('chunks/reader138.part089') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part089
+          path: chunks/reader138.part089
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 090
+        if: ${{ hashFiles('chunks/reader138.part090') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part090
+          path: chunks/reader138.part090
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 091
+        if: ${{ hashFiles('chunks/reader138.part091') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part091
+          path: chunks/reader138.part091
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 092
+        if: ${{ hashFiles('chunks/reader138.part092') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part092
+          path: chunks/reader138.part092
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 093
+        if: ${{ hashFiles('chunks/reader138.part093') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part093
+          path: chunks/reader138.part093
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 094
+        if: ${{ hashFiles('chunks/reader138.part094') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part094
+          path: chunks/reader138.part094
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 095
+        if: ${{ hashFiles('chunks/reader138.part095') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part095
+          path: chunks/reader138.part095
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 096
+        if: ${{ hashFiles('chunks/reader138.part096') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part096
+          path: chunks/reader138.part096
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 097
+        if: ${{ hashFiles('chunks/reader138.part097') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part097
+          path: chunks/reader138.part097
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 098
+        if: ${{ hashFiles('chunks/reader138.part098') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part098
+          path: chunks/reader138.part098
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 099
+        if: ${{ hashFiles('chunks/reader138.part099') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part099
+          path: chunks/reader138.part099
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 100
+        if: ${{ hashFiles('chunks/reader138.part100') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part100
+          path: chunks/reader138.part100
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 101
+        if: ${{ hashFiles('chunks/reader138.part101') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part101
+          path: chunks/reader138.part101
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 102
+        if: ${{ hashFiles('chunks/reader138.part102') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part102
+          path: chunks/reader138.part102
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 103
+        if: ${{ hashFiles('chunks/reader138.part103') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part103
+          path: chunks/reader138.part103
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 104
+        if: ${{ hashFiles('chunks/reader138.part104') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part104
+          path: chunks/reader138.part104
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 105
+        if: ${{ hashFiles('chunks/reader138.part105') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part105
+          path: chunks/reader138.part105
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 106
+        if: ${{ hashFiles('chunks/reader138.part106') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part106
+          path: chunks/reader138.part106
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 107
+        if: ${{ hashFiles('chunks/reader138.part107') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part107
+          path: chunks/reader138.part107
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 108
+        if: ${{ hashFiles('chunks/reader138.part108') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part108
+          path: chunks/reader138.part108
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 109
+        if: ${{ hashFiles('chunks/reader138.part109') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part109
+          path: chunks/reader138.part109
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 110
+        if: ${{ hashFiles('chunks/reader138.part110') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part110
+          path: chunks/reader138.part110
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 111
+        if: ${{ hashFiles('chunks/reader138.part111') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part111
+          path: chunks/reader138.part111
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 112
+        if: ${{ hashFiles('chunks/reader138.part112') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part112
+          path: chunks/reader138.part112
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 113
+        if: ${{ hashFiles('chunks/reader138.part113') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part113
+          path: chunks/reader138.part113
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 114
+        if: ${{ hashFiles('chunks/reader138.part114') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part114
+          path: chunks/reader138.part114
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 115
+        if: ${{ hashFiles('chunks/reader138.part115') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part115
+          path: chunks/reader138.part115
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 116
+        if: ${{ hashFiles('chunks/reader138.part116') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part116
+          path: chunks/reader138.part116
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 117
+        if: ${{ hashFiles('chunks/reader138.part117') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part117
+          path: chunks/reader138.part117
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 118
+        if: ${{ hashFiles('chunks/reader138.part118') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part118
+          path: chunks/reader138.part118
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 119
+        if: ${{ hashFiles('chunks/reader138.part119') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part119
+          path: chunks/reader138.part119
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 120
+        if: ${{ hashFiles('chunks/reader138.part120') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part120
+          path: chunks/reader138.part120
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 121
+        if: ${{ hashFiles('chunks/reader138.part121') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part121
+          path: chunks/reader138.part121
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 122
+        if: ${{ hashFiles('chunks/reader138.part122') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part122
+          path: chunks/reader138.part122
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 123
+        if: ${{ hashFiles('chunks/reader138.part123') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part123
+          path: chunks/reader138.part123
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 124
+        if: ${{ hashFiles('chunks/reader138.part124') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part124
+          path: chunks/reader138.part124
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 125
+        if: ${{ hashFiles('chunks/reader138.part125') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part125
+          path: chunks/reader138.part125
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 126
+        if: ${{ hashFiles('chunks/reader138.part126') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part126
+          path: chunks/reader138.part126
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Upload part 127
+        if: ${{ hashFiles('chunks/reader138.part127') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader138-part127
+          path: chunks/reader138.part127
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
